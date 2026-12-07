@@ -12,7 +12,21 @@
 #include "rclcpp/rclcpp.hpp"
 #include "socket_can.hpp"
 
+#include <cstring>
+
 namespace odrive_ros2_control {
+
+constexpr auto kEffortLimitInterfaceName = "effort_limit_ratio";
+constexpr uint8_t kSupportedFwMajor = 0;
+constexpr uint8_t kSupportedFwMinor = 6;
+constexpr uint8_t kSupportedFwRevision = 12;
+constexpr uint16_t kCurrentSoftMaxEndpointId = 308;
+constexpr uint8_t kRxSdoCmdId = 0x04;
+constexpr uint8_t kSdoWriteOpcode = 0x01;
+constexpr size_t kSdoFrameLength = 8;
+constexpr size_t kSdoEndpointIdOffset = 1;
+constexpr size_t kSdoValueOffset = 4;
+constexpr double kMaxEffortLimitRatio = 1.0;
 
 class Axis;
 
@@ -44,6 +58,7 @@ private:
     std::string get_error_string(uint32_t error_code);
     osc_interfaces::msg::MotorsStates generate_motors_states_msg(const rclcpp::Time& timestamp);
     std::string decode_error(uint32_t code);
+    void update_effort_limit(Axis& axis);
 
     bool active_;
     EpollEventLoop event_loop_;
@@ -93,6 +108,13 @@ struct Axis {
     double direction_multiplier_ = 1.0;
     double gear_ratio_ = 1.0;
 
+    double effort_limit_ratio_ = kMaxEffortLimitRatio;
+    bool effort_limit_declared_ = false;
+    bool effort_limit_supported_ = false;
+    bool effort_limit_resend_ = false;
+    float current_soft_max_ = NAN;
+    double sent_effort_limit_ratio_ = NAN;
+
     // Indicates which controller inputs are enabled. This is configured by the
     // controller that sits on top of this hardware interface. Multiple inputs
     // can be enabled at the same time, in this case the non-primary inputs are
@@ -103,6 +125,7 @@ struct Axis {
     bool torque_input_enabled_ = false;
 
     uint32_t error_code_ = ODRIVE_ERROR_NONE;
+    uint32_t disarm_reason_ = ODRIVE_ERROR_NONE;
     uint32_t procedure_result_ = PROCEDURE_RESULT_SUCCESS;
     uint32_t axis_state_ = AXIS_STATE_IDLE;
 
@@ -115,6 +138,23 @@ struct Axis {
         frame.can_dlc = msg.msg_length;
         msg.encode_buf(frame.data);
 
+        can_intf_->send_can_frame(frame);
+    }
+
+    void request_version() const {
+        struct can_frame frame = {};
+        frame.can_id = (node_id_ << 5 | Get_Version_msg_t::cmd_id) | CAN_RTR_FLAG;
+        can_intf_->send_can_frame(frame);
+    }
+
+    void write_current_soft_max(float value) const {
+        struct can_frame frame = {};
+        frame.can_id = node_id_ << 5 | kRxSdoCmdId;
+        frame.can_dlc = kSdoFrameLength;
+        frame.data[0] = kSdoWriteOpcode;
+        frame.data[kSdoEndpointIdOffset] = kCurrentSoftMaxEndpointId & 0xFF;
+        frame.data[kSdoEndpointIdOffset + 1] = kCurrentSoftMaxEndpointId >> 8;
+        std::memcpy(frame.data + kSdoValueOffset, &value, sizeof(value));
         can_intf_->send_can_frame(frame);
     }
 };
@@ -207,6 +247,11 @@ CallbackReturn ODriveHardwareInterface::on_init(const hardware_interface::Hardwa
         }
 
         auto& axis = axes_.back();
+        for (const auto& command_interface : joint.command_interfaces) {
+            if (command_interface.name == kEffortLimitInterfaceName) {
+                axis.effort_limit_declared_ = true;
+            }
+        }
         auto rotation_param_it = joint.parameters.find("inverse_rotation");
         if (rotation_param_it != joint.parameters.end()) {
             const auto& rotation_param = rotation_param_it->second;
@@ -254,6 +299,28 @@ CallbackReturn ODriveHardwareInterface::on_init(const hardware_interface::Hardwa
         info_.hardware_parameters.at("motor_state_topic"));
     heartbeat_timeout_s_ = std::stod(info.hardware_parameters.at("heartbeat_timeout_period_s"));
     timestamp_pub_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+
+    const bool any_effort_limit = std::any_of(axes_.begin(), axes_.end(), [](const Axis& axis) {
+        return axis.effort_limit_declared_;
+    });
+    if (any_effort_limit) {
+        try {
+            const float current_soft_max = std::stof(info_.hardware_parameters.at("current_soft_max"));
+            if (!std::isfinite(current_soft_max) || current_soft_max <= 0.0f) {
+                throw std::invalid_argument("current_soft_max must be positive and finite");
+            }
+            for (auto& axis : axes_) {
+                axis.current_soft_max_ = current_soft_max;
+            }
+        } catch (const std::exception& e) {
+            RCLCPP_ERROR(
+                rclcpp::get_logger("ODriveHardwareInterface"),
+                "Invalid or missing 'current_soft_max': %s",
+                e.what()
+            );
+            return CallbackReturn::ERROR;
+        }
+    }
     return CallbackReturn::SUCCESS;
 }
 
@@ -283,6 +350,12 @@ CallbackReturn ODriveHardwareInterface::on_activate(const State&) {
 
     active_ = true;
     for (auto& axis : axes_) {
+        axis.effort_limit_supported_ = false;
+        axis.effort_limit_resend_ = false;
+        axis.sent_effort_limit_ratio_ = NAN;
+        if (axis.effort_limit_declared_) {
+            axis.request_version();
+        }
         set_axis_command_mode(axis);
     }
 
@@ -294,6 +367,10 @@ CallbackReturn ODriveHardwareInterface::on_deactivate(const State&) {
 
     active_ = false;
     for (auto& axis : axes_) {
+        if (axis.effort_limit_supported_) {
+            axis.write_current_soft_max(axis.current_soft_max_);
+            axis.effort_limit_supported_ = false;
+        }
         set_axis_command_mode(axis);
     }
 
@@ -307,7 +384,7 @@ std::vector<hardware_interface::StateInterface> ODriveHardwareInterface::export_
         state_interfaces.emplace_back(hardware_interface::StateInterface(
             info_.joints[i].name,
             hardware_interface::HW_IF_EFFORT,
-            &axes_[i].torque_target_
+            &axes_[i].torque_estimate_
         ));
         state_interfaces.emplace_back(hardware_interface::StateInterface(
             info_.joints[i].name,
@@ -343,6 +420,13 @@ std::vector<hardware_interface::CommandInterface> ODriveHardwareInterface::expor
             hardware_interface::HW_IF_POSITION,
             &axes_[i].pos_setpoint_
         ));
+        if (axes_[i].effort_limit_declared_) {
+            command_interfaces.emplace_back(hardware_interface::CommandInterface(
+                info_.joints[i].name,
+                kEffortLimitInterfaceName,
+                &axes_[i].effort_limit_ratio_
+            ));
+        }
     }
 
     return command_interfaces;
@@ -403,6 +487,7 @@ return_type ODriveHardwareInterface::read(const rclcpp::Time& timestamp, const r
 
 return_type ODriveHardwareInterface::write(const rclcpp::Time&, const rclcpp::Duration&) {
     for (auto& axis : axes_) {
+        update_effort_limit(axis);
         // Send the CAN message that fits the set of enabled setpoints
         if (axis.pos_input_enabled_) {
             Set_Input_Pos_msg_t msg;
@@ -436,9 +521,35 @@ return_type ODriveHardwareInterface::write(const rclcpp::Time&, const rclcpp::Du
 void ODriveHardwareInterface::on_can_msg(const can_frame& frame) {
     for (auto& axis : axes_) {
         if ((frame.can_id >> 5) == axis.node_id_) {
+            if ((frame.can_id & 0x1F) == Heartbeat_msg_t::cmd_id && axis.timestamp_heartbeat_.nanoseconds() != 0
+                && timestamp_.seconds() - axis.timestamp_heartbeat_.seconds() > heartbeat_timeout_s_) {
+                axis.effort_limit_resend_ = true;
+            }
             axis.on_can_msg(timestamp_, frame);
         }
     }
+}
+
+void ODriveHardwareInterface::update_effort_limit(Axis& axis) {
+    const double ratio = axis.effort_limit_ratio_;
+    if (!axis.effort_limit_supported_ || !std::isfinite(ratio) || ratio <= 0.0) {
+        return;
+    }
+    const double clamped_ratio = std::min(ratio, kMaxEffortLimitRatio);
+    if (clamped_ratio == axis.sent_effort_limit_ratio_ && !axis.effort_limit_resend_) {
+        return;
+    }
+    const float current_limit = static_cast<float>(clamped_ratio * axis.current_soft_max_);
+    axis.write_current_soft_max(current_limit);
+    axis.sent_effort_limit_ratio_ = clamped_ratio;
+    axis.effort_limit_resend_ = false;
+    RCLCPP_DEBUG(
+        rclcpp::get_logger("ODriveHardwareInterface"),
+        "Node %u effort limit ratio %f, current soft max %f A.",
+        axis.node_id_,
+        clamped_ratio,
+        current_limit
+    );
 }
 
 void ODriveHardwareInterface::set_axis_command_mode(const Axis& axis) {
@@ -542,6 +653,9 @@ osc_interfaces::msg::MotorsStates ODriveHardwareInterface::generate_motors_state
             motor_msg.command_setpoint = 0.0;
             motor_msg.command_actual = 0.0;
             motor_msg.status_detail = ODRIVE_PROCEDURE_RESULT_MAP.at(axis.procedure_result_);
+            if (axis.procedure_result_ == PROCEDURE_RESULT_DISARMED && axis.disarm_reason_ != ODRIVE_ERROR_NONE) {
+                motor_msg.status_detail += ": " + decode_error(axis.disarm_reason_);
+            }
         } else {
             // Axis is not running in closed loop control
             motor_msg.motor_status = osc_interfaces::msg::DeviceStatus::STATUS_IDLE;
@@ -611,6 +725,27 @@ void Axis::on_can_msg(const rclcpp::Time& timestamp, const can_frame& frame) {
         case Get_Error_msg_t::cmd_id: {
             if (Get_Error_msg_t msg; try_decode(msg)) {
                 error_code_ = msg.Active_Errors;
+                disarm_reason_ = msg.Disarm_Reason;
+            }
+        } break;
+        case Get_Version_msg_t::cmd_id: {
+            if (Get_Version_msg_t msg; try_decode(msg)) {
+                effort_limit_supported_ = msg.Fw_Version_Major == kSupportedFwMajor
+                                       && msg.Fw_Version_Minor == kSupportedFwMinor
+                                       && msg.Fw_Version_Revision == kSupportedFwRevision;
+                if (!effort_limit_supported_) {
+                    RCLCPP_ERROR_ONCE(
+                        rclcpp::get_logger("ODriveHardwareInterface"),
+                        "Node %u runs firmware %u.%u.%u, only %u.%u.%u supports the effort limit; it is disabled.",
+                        node_id_,
+                        msg.Fw_Version_Major,
+                        msg.Fw_Version_Minor,
+                        msg.Fw_Version_Revision,
+                        kSupportedFwMajor,
+                        kSupportedFwMinor,
+                        kSupportedFwRevision
+                    );
+                }
             }
         } break;
         case Heartbeat_msg_t::cmd_id: {
