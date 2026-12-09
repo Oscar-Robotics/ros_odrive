@@ -12,6 +12,10 @@
 #include "rclcpp/rclcpp.hpp"
 #include "socket_can.hpp"
 
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
 #include <cstring>
 
 namespace odrive_ros2_control {
@@ -27,6 +31,12 @@ constexpr size_t kSdoFrameLength = 8;
 constexpr size_t kSdoEndpointIdOffset = 1;
 constexpr size_t kSdoValueOffset = 4;
 constexpr double kMaxEffortLimitRatio = 1.0;
+constexpr auto kRearmDelay = std::chrono::seconds(1);
+constexpr size_t kMaxRearmsPerWindow = 5;
+constexpr auto kRearmWindow = std::chrono::minutes(1);
+constexpr double kRestCommandTolerance = 1e-3;
+constexpr auto kLoopStallWarning = std::chrono::milliseconds(500);
+constexpr uint32_t kRearmableDisarmReasons = ODRIVE_ERROR_WATCHDOG_TIMER_EXPIRED;
 
 class Axis;
 
@@ -54,13 +64,14 @@ public:
 
 private:
     void on_can_msg(const can_frame& frame);
-    void set_axis_command_mode(const Axis& axis);
+    void set_axis_command_mode(Axis& axis);
+    void rearm_if_disarmed(Axis& axis);
     std::string get_error_string(uint32_t error_code);
     osc_interfaces::msg::MotorsStates generate_motors_states_msg(const rclcpp::Time& timestamp);
     std::string decode_error(uint32_t code);
     void update_effort_limit(Axis& axis);
 
-    bool active_;
+    bool active_ = false;
     EpollEventLoop event_loop_;
     std::vector<Axis> axes_;
     std::string can_intf_name_;
@@ -70,6 +81,7 @@ private:
     std::shared_ptr<SimplePublisher<osc_interfaces::msg::MotorsStates>> pub_;
     double pub_period_s_;
     double heartbeat_timeout_s_;
+    std::chrono::steady_clock::time_point last_read_time_;
 };
 
 struct Axis {
@@ -131,6 +143,13 @@ struct Axis {
 
     rclcpp::Time timestamp_heartbeat_{rclcpp::Time(0, 0, RCL_ROS_TIME)};
 
+    std::chrono::steady_clock::time_point arm_request_time_;
+    std::chrono::steady_clock::time_point error_report_time_;
+    std::array<std::chrono::steady_clock::time_point, kMaxRearmsPerWindow> rearm_times_{};
+    size_t oldest_rearm_slot_ = 0;
+    bool rearm_refused_ = false;
+    bool rest_wait_reported_ = false;
+
     template <typename T>
     void send(const T& msg) const {
         struct can_frame frame;
@@ -141,10 +160,30 @@ struct Axis {
         can_intf_->send_can_frame(frame);
     }
 
-    void request_version() const {
+    template <typename T>
+    void request() const {
         struct can_frame frame = {};
-        frame.can_id = (node_id_ << 5 | Get_Version_msg_t::cmd_id) | CAN_RTR_FLAG;
+        frame.can_id = (node_id_ << 5 | T::cmd_id) | CAN_RTR_FLAG;
         can_intf_->send_can_frame(frame);
+    }
+
+    bool has_input_enabled() const { return pos_input_enabled_ || vel_input_enabled_ || torque_input_enabled_; }
+
+    bool has_fresh_error_report() const { return error_report_time_ > arm_request_time_; }
+
+    bool has_rest_command() const {
+        return !pos_input_enabled_ && (!vel_input_enabled_ || std::abs(vel_setpoint_) < kRestCommandTolerance)
+            && (!torque_input_enabled_ || std::abs(torque_setpoint_) < kRestCommandTolerance);
+    }
+
+    bool reached_rearm_limit(std::chrono::steady_clock::time_point now) const {
+        const auto oldest = rearm_times_[oldest_rearm_slot_];
+        return oldest != std::chrono::steady_clock::time_point{} && now - oldest < kRearmWindow;
+    }
+
+    void record_rearm(std::chrono::steady_clock::time_point now) {
+        rearm_times_[oldest_rearm_slot_] = now;
+        oldest_rearm_slot_ = (oldest_rearm_slot_ + 1) % kMaxRearmsPerWindow;
     }
 
     void write_current_soft_max(float value) const {
@@ -349,12 +388,13 @@ CallbackReturn ODriveHardwareInterface::on_activate(const State&) {
     // Therefore we enable the ODrives only in perform_command_mode_switch().
 
     active_ = true;
+    last_read_time_ = {};
     for (auto& axis : axes_) {
         axis.effort_limit_supported_ = false;
         axis.effort_limit_resend_ = false;
         axis.sent_effort_limit_ratio_ = NAN;
         if (axis.effort_limit_declared_) {
-            axis.request_version();
+            axis.request<Get_Version_msg_t>();
         }
         set_axis_command_mode(axis);
     }
@@ -474,8 +514,22 @@ return_type ODriveHardwareInterface::perform_command_mode_switch(
 return_type ODriveHardwareInterface::read(const rclcpp::Time& timestamp, const rclcpp::Duration&) {
     timestamp_ = timestamp;
 
+    const auto read_time = std::chrono::steady_clock::now();
+    const std::chrono::duration<double> loop_gap = read_time - last_read_time_;
+    if (last_read_time_ != std::chrono::steady_clock::time_point{} && loop_gap > kLoopStallWarning) {
+        RCLCPP_WARN(
+            rclcpp::get_logger("ODriveHardwareInterface"),
+            "ros2_control loop blocked for %.2f s since the last read.",
+            loop_gap.count()
+        );
+    }
+    last_read_time_ = read_time;
+
     while (can_intf_.read_nonblocking()) {
         // repeat until CAN interface has no more messages
+    }
+    for (auto& axis : axes_) {
+        rearm_if_disarmed(axis);
     }
     if ((timestamp_.seconds() - timestamp_pub_.seconds()) > pub_period_s_) {
         osc_interfaces::msg::MotorsStates msg = generate_motors_states_msg(timestamp);
@@ -552,7 +606,7 @@ void ODriveHardwareInterface::update_effort_limit(Axis& axis) {
     );
 }
 
-void ODriveHardwareInterface::set_axis_command_mode(const Axis& axis) {
+void ODriveHardwareInterface::set_axis_command_mode(Axis& axis) {
     if (!active_) {
         RCLCPP_INFO(rclcpp::get_logger("ODriveHardwareInterface"), "Interface inactive. Setting axis to idle.");
         Set_Axis_State_msg_t idle_msg;
@@ -588,6 +642,66 @@ void ODriveHardwareInterface::set_axis_command_mode(const Axis& axis) {
     axis.send(control_msg);
     axis.send(clear_error_msg);
     axis.send(state_msg);
+    axis.error_code_ = ODRIVE_ERROR_NONE;
+    axis.disarm_reason_ = ODRIVE_ERROR_NONE;
+    axis.arm_request_time_ = std::chrono::steady_clock::now();
+    axis.rearm_refused_ = false;
+    axis.rest_wait_reported_ = false;
+}
+
+void ODriveHardwareInterface::rearm_if_disarmed(Axis& axis) {
+    const auto now = std::chrono::steady_clock::now();
+    if (!active_ || !axis.has_input_enabled() || axis.rearm_refused_
+        || axis.procedure_result_ != PROCEDURE_RESULT_DISARMED || !axis.has_fresh_error_report()
+        || now - axis.arm_request_time_ < kRearmDelay) {
+        return;
+    }
+
+    const auto reason = [&axis, this] {
+        return axis.disarm_reason_ == ODRIVE_ERROR_NONE ? std::string("no reason") : decode_error(axis.disarm_reason_);
+    };
+    if ((axis.disarm_reason_ & ~kRearmableDisarmReasons) != 0) {
+        RCLCPP_ERROR(
+            rclcpp::get_logger("ODriveHardwareInterface"),
+            "Node %u disarmed (%s), not re-arming.",
+            axis.node_id_,
+            reason().c_str()
+        );
+        axis.rearm_refused_ = true;
+        return;
+    }
+    if (axis.reached_rearm_limit(now)) {
+        RCLCPP_ERROR(
+            rclcpp::get_logger("ODriveHardwareInterface"),
+            "Node %u disarmed (%s), already re-armed %zu times in the last minute, not re-arming.",
+            axis.node_id_,
+            reason().c_str(),
+            kMaxRearmsPerWindow
+        );
+        axis.rearm_refused_ = true;
+        return;
+    }
+    if (!std::all_of(axes_.begin(), axes_.end(), [](const Axis& other) { return other.has_rest_command(); })) {
+        if (!axis.rest_wait_reported_) {
+            RCLCPP_WARN(
+                rclcpp::get_logger("ODriveHardwareInterface"),
+                "Node %u disarmed (%s), waiting for a zero command to re-arm.",
+                axis.node_id_,
+                reason().c_str()
+            );
+            axis.rest_wait_reported_ = true;
+        }
+        return;
+    }
+
+    RCLCPP_WARN(
+        rclcpp::get_logger("ODriveHardwareInterface"),
+        "Node %u disarmed (%s), re-arming.",
+        axis.node_id_,
+        reason().c_str()
+    );
+    axis.record_rearm(now);
+    set_axis_command_mode(axis);
 }
 
 osc_interfaces::msg::MotorsStates ODriveHardwareInterface::generate_motors_states_msg(const rclcpp::Time& timestamp) {
@@ -726,6 +840,7 @@ void Axis::on_can_msg(const rclcpp::Time& timestamp, const can_frame& frame) {
             if (Get_Error_msg_t msg; try_decode(msg)) {
                 error_code_ = msg.Active_Errors;
                 disarm_reason_ = msg.Disarm_Reason;
+                error_report_time_ = std::chrono::steady_clock::now();
             }
         } break;
         case Get_Version_msg_t::cmd_id: {
@@ -753,6 +868,9 @@ void Axis::on_can_msg(const rclcpp::Time& timestamp, const can_frame& frame) {
                 timestamp_heartbeat_ = timestamp;
                 procedure_result_ = msg.Procedure_Result;
                 axis_state_ = msg.Axis_State;
+                if (procedure_result_ == PROCEDURE_RESULT_DISARMED && !has_fresh_error_report()) {
+                    request<Get_Error_msg_t>();
+                }
             }
         } break;
             // silently ignore unimplemented command IDs
